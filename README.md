@@ -323,3 +323,24 @@ It checks the following for both the MLA and MHA variants:
 - Radford et al. *Language Models are Unsupervised Multitask Learners*. OpenAI, 2019.
 - Su et al. *RoFormer: Enhanced Transformer with Rotary Position Embedding*. 2021. arXiv:2104.09864.
 - Karpathy. *nanoGPT*. https://github.com/karpathy/nanoGPT. The memory-mapped data pipeline follows the approach used there.
+
+## Supervised fine-tuning (chat) on lmsys-chat-1m
+
+`sft.py` fine-tunes a pretrained checkpoint on [lmsys/lmsys-chat-1m](https://huggingface.co/datasets/lmsys/lmsys-chat-1m)
+(gated: accept the terms on Hugging Face and run `huggingface-cli login` first).
+
+```bash
+python sft.py --prepare                          # download (~1.5 GB), keep English unflagged chats -> data/sft_lmsys/
+python sft.py --base_ckpt out_mla/ckpt_best.pt   # -> out_mla_sft/ckpt_best.pt, plots/out_mla_sft_*.png
+python sft.py --base_ckpt out_mha/ckpt_best.pt   # -> out_mha_sft/ckpt_best.pt
+python plot.py out_mla_sft out_mha_sft           # compare the two SFT runs
+
+# the fine-tuned models are normal checkpoints; generate.py detects the chat format
+python generate.py --ckpt out_mla_sft/ckpt_best.pt --prompt "What is the capital of France?"
+python generate.py --mla_ckpt out_mla_sft/ckpt_best.pt --mha_ckpt out_mha_sft/ckpt_best.pt --prompt "..."
+```
+
+Conversations are formatted as `<|user|> … <|assistant|> … <|endoftext|>` using two unused ids of the
+padded vocab (50257, 50258) as role markers, truncated to `block_size + 1` tokens. The loss is computed
+only on assistant tokens (user tokens get target -1, which the loss ignores). The checkpoint stores
+`chat_format: True` in its train config, which tells `generate.py` to wrap the prompt and stop at `<|endoftext|>`.

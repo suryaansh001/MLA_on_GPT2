@@ -10,6 +10,9 @@ Generate text from trained checkpoints and compare the KV-cache memory of MLA an
   # single model (old behaviour)
   python generate.py --ckpt out/ckpt_best.pt --prompt "The best way to learn"
 
+  # chat models fine-tuned with sft.py are detected automatically
+  python generate.py --ckpt out_mla_sft/ckpt_best.pt --prompt "What is the capital of France?"
+
 In compare mode both models get the same prompt and the same random seed. During
 generation the script measures the bytes held by the KV-cache tensors after every step,
 prints a comparison table and saves plots/kv_cache_comparison.png (disable with --no_plot).
@@ -24,20 +27,30 @@ import tiktoken
 import torch
 
 from model import GPT
+from sft import chat_prompt_ids, chat_reply_text
 
 MiB = 1024 ** 2
 
 
-def run_model(path, args, enc, x, seed):
+def run_model(path, args, enc, seed):
     """Load a checkpoint, generate num_samples samples and measure the KV-cache. Returns a stats dict."""
     model, ckpt = GPT.from_checkpoint(path, args.device)
     model.eval()
     cfg = model.config
     cuda = args.device.startswith("cuda")
 
+    # models fine-tuned with sft.py expect "<|user|> prompt <|assistant|>" and end replies with <|endoftext|>
+    chat = ckpt.get("train_config", {}).get("chat_format", False)
+    if chat:
+        ids = chat_prompt_ids(enc, args.prompt)
+    else:
+        ids = enc.encode_ordinary(args.prompt) if args.prompt else [enc.eot_token]
+    x = torch.tensor([ids], dtype=torch.long, device=args.device)
+
     per_tok = model.kv_cache_elems_per_token()
     elem_size = next(model.parameters()).element_size()
-    print(f"loaded {path} (iter {ckpt['iter']}, val loss {ckpt['best_val_loss']:.4f})")
+    print(f"loaded {path} (iter {ckpt['iter']}, val loss {ckpt['best_val_loss']:.4f})"
+          f"{'  [chat model]' if chat else ''}")
     print(f"attn={cfg.attn_type}  params={model.num_params() / 1e6:.2f}M  "
           f"KV-cache per token: {per_tok} elems ({per_tok * elem_size / 1024:.2f} KiB at "
           f"{elem_size * 8}-bit, {per_tok * 2 / 1024:.2f} KiB in fp16)")
@@ -54,8 +67,11 @@ def run_model(path, args, enc, x, seed):
         dt = time.time() - t0
         if s == 0:
             cache_curve = curve
-        text = enc.decode([t for t in out[0].tolist() if t < enc.n_vocab])
-        print(text.replace("<|endoftext|>", "\n[EOT]\n"))
+        if chat:
+            print(f"user: {args.prompt}\nassistant: {chat_reply_text(enc, out[0, len(ids):].tolist())}")
+        else:
+            text = enc.decode([t for t in out[0].tolist() if t < enc.n_vocab])
+            print(text.replace("<|endoftext|>", "\n[EOT]\n"))
         kv = f"  KV-cache peak {max(curve) / MiB:.3f} MiB" if curve else ""
         print(f"--- {args.max_new_tokens / dt:.1f} tokens/s{kv} " + "-" * 40)
 
@@ -101,8 +117,8 @@ def plot_comparison(results, path):
     ax_c.set(title="KV-cache size during generation (measured)", xlabel="generation step",
              ylabel="KV-cache (MiB)")
     ax_c.legend(loc="upper left")
-    ax_c.text(0.99, 0.02, "drops = context window full, cache restarted on a sliding window",
-              transform=ax_c.transAxes, ha="right", va="bottom", fontsize=9, color=INK_2)
+    # ax_c.text(0.99, 0.02, "drops = context window full, cache restarted on a sliding window",
+    #           transform=ax_c.transAxes, ha="right", va="bottom", fontsize=9, color=INK_2)
 
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     fig.tight_layout()
@@ -140,14 +156,12 @@ def main():
     # same seed for every model so the samples are comparable
     seed = args.seed if args.seed is not None else random.randrange(2 ** 31)
     enc = tiktoken.get_encoding("gpt2")
-    ids = enc.encode_ordinary(args.prompt) if args.prompt else [enc.eot_token]
-    x = torch.tensor([ids], dtype=torch.long, device=args.device)
     if compare:
         print(f"comparing {len(paths)} models: {', '.join(paths)}  (seed {seed})\n")
 
     results = []
     for path in paths:
-        results.append(run_model(path, args, enc, x, seed))
+        results.append(run_model(path, args, enc, seed))
         print()
 
     if compare:
